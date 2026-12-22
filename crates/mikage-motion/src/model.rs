@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::document::{read_model_document, Document, ParseOptions};
 use crate::error::{Error, Result};
-use crate::texture::{block_size, decode_bc3, decode_texture, halve, rgba_size, MAX_DIMENSION};
+use crate::texture::{
+    block_size, decode_bc3, decode_texture, expand_runs, halve, rgba_size, MAX_DIMENSION,
+};
 use crate::value::Value;
 
 const MAX_MODEL_RGBA_BYTES: usize = 256 * 1024 * 1024;
@@ -171,6 +173,22 @@ impl Model {
         build(document, storage, role, budget, &first_string)
     }
 
+    /// Loads a model that is spread over several files, such as a body, a head
+    /// and shared timelines. Each file keeps its own atlases, curves and
+    /// motions: a layer looks in the file it comes from first. The last file
+    /// with player metadata supplies it.
+    pub fn compose(files: &[&[u8]], options: &mut ParseOptions) -> Result<Model> {
+        if let [file] = files {
+            return Self::load(file, options);
+        }
+        let documents = files
+            .iter()
+            .map(|file| read_model_document(file, options))
+            .collect::<Result<Vec<_>>>()?;
+        let budget = MAX_MODEL_RGBA_BYTES.max(options.limits.max_file_bytes);
+        compose(documents, budget)
+    }
+
     /// Halves every atlas `times` times to save memory. Icons and meshes keep
     /// their coordinates. Call it before the model is shared: atlases in use
     /// elsewhere stay as they are.
@@ -200,7 +218,6 @@ impl Model {
         self.archives.last().map_or(self, |archive| archive)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_base_motion(&self) -> bool {
         let primary = self.primary_archive();
         let has = |archive: &Model| {
@@ -457,8 +474,14 @@ impl AtlasLoader<'_> {
                 self.chunks[chunk].clone()
             };
         } else {
-            texture.rgba =
-                decode_texture(width, height, &texture.kind, self.spec, &self.chunks[chunk])?;
+            let packed = descriptor.find("compress").and_then(Value::as_str) == Some("RL");
+            let expanded = if packed {
+                Some(expand_runs(&self.chunks[chunk], &texture.kind, size)?)
+            } else {
+                None
+            };
+            let bytes = expanded.as_ref().unwrap_or(&self.chunks[chunk]);
+            texture.rgba = decode_texture(width, height, &texture.kind, self.spec, bytes)?;
         }
         Ok(Atlas {
             texture: Arc::new(texture),
@@ -479,6 +502,46 @@ fn canvas_axis(screen: &Value, key: &str) -> Result<u32> {
         return Err(Error::limit("PSB model: canvas dimension exceeds limit"));
     }
     Ok(result)
+}
+
+fn compose(documents: Vec<(Document, String)>, budget: usize) -> Result<Model> {
+    let has_base = |(document, _): &(Document, String)| {
+        let metadata = document.root.find("metadata");
+        metadata.and_then(|m| m.find("base")).is_some()
+    };
+    let primary = documents
+        .iter()
+        .rposition(has_base)
+        .ok_or_else(|| invalid("missing", "metadata"))?;
+    let mut archives = Vec::with_capacity(documents.len());
+    for (index, (document, first_string)) in documents.into_iter().enumerate() {
+        let role = if index == primary {
+            ArchiveRole::Primary
+        } else {
+            ArchiveRole::Library
+        };
+        let storage = AtlasStorage::default();
+        archives.push(Arc::new(build(
+            document,
+            storage,
+            role,
+            budget,
+            &first_string,
+        )?));
+    }
+    let primary = archives.remove(primary);
+    let model = Model {
+        screen: primary.screen,
+        archives: archives.into_iter().chain([primary]).collect(),
+        ..Model::default()
+    };
+    if !model.has_base_motion() {
+        return Err(Error::invalid("PSB model: base motion is unavailable"));
+    }
+    if model.archives.iter().all(|a| a.sources.is_empty()) {
+        return Err(Error::invalid("PSB model: missing texture atlas"));
+    }
+    Ok(model)
 }
 
 fn build(
@@ -619,6 +682,54 @@ mod tests {
         let retained = load(AtlasStorage::RetainBc3, ArchiveRole::Library).unwrap();
         assert_eq!(retained.sources["s"].texture.bc3.len(), 16);
         assert!(load(AtlasStorage::Decoded, ArchiveRole::Standalone).is_err());
+    }
+
+    #[test]
+    fn composed_files_keep_their_own_atlases() {
+        let motion = |name: &str| {
+            let motions = map([(
+                name,
+                map(["layer", "parameter"].map(|k| (k, Value::Array(Vec::new())))),
+            )]);
+            ("object", map([("c", map([("motion", motions)]))]))
+        };
+        let base =
+            map([("chara", "c"), ("motion", "all")].map(|(k, v)| (k, Value::String(v.to_owned()))));
+        let metadata = map([
+            ("scale", Value::Int(1)),
+            ("base", base),
+            ("timelineControl", Value::Array(Vec::new())),
+        ]);
+        let part = |entry: (&str, Value)| {
+            let mut part = document();
+            if let Value::Object(root) = &mut part.root {
+                root.insert(entry.0.to_owned(), entry.1);
+            }
+            (part, "DXT5".to_owned())
+        };
+        let files = || {
+            [
+                ("metadata", metadata.clone()),
+                motion("all"),
+                motion("head"),
+            ]
+            .map(part)
+            .to_vec()
+        };
+        let model = compose(files(), 1024).unwrap();
+        // The file with the metadata moves to the end.
+        assert_eq!(model.archives.len(), 3);
+        assert_eq!(model.primary_archive().base_motion, "all");
+        let textures: Vec<_> = model
+            .archives
+            .iter()
+            .map(|a| Arc::as_ptr(&a.sources["s"].texture))
+            .collect();
+        assert!(textures[0] != textures[1] && textures[1] != textures[2]);
+        let mut incomplete = files();
+        incomplete.remove(1);
+        assert!(compose(incomplete, 1024).is_err());
+        assert!(compose(files().split_off(1), 1024).is_err());
     }
 
     #[test]

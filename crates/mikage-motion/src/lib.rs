@@ -39,7 +39,7 @@ mod wind;
 
 pub use document::{parse_document, Document, Limits, ParseOptions};
 pub use error::{Error, ErrorKind, Result};
-pub use key::find_header_key;
+pub use key::{find_header_key, find_key, is_encrypted};
 pub use model::{
     ArchiveRole, Atlas, AtlasStorage, Icon, Model, Screen, Texture, Timeline, VariableKey,
     VariableKeyContent, VariableTrack,

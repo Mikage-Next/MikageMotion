@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::key::find_header_key;
+use crate::key::{find_key, needs_key};
 use crate::mdf::inflate_mdf;
 use crate::value::Value;
 
@@ -69,7 +69,7 @@ pub fn parse_document(bytes: &[u8], options: &mut ParseOptions) -> Result<Docume
     read_archive(bytes, options, false).map(|(document, _)| document)
 }
 
-/// Like [`parse_document`], but recovers a missing key from the header and
+/// Like [`parse_document`], but recovers a missing key from the file and
 /// also returns string table entry zero when a legacy texture descriptor
 /// supplies a non-string type (empty otherwise).
 pub(crate) fn read_model_document(
@@ -190,8 +190,13 @@ fn read_raw(bytes: &[u8], options: &mut ParseOptions, model: bool) -> Result<(Do
     };
     let mut key = options.key;
     let stored_flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    if model && key.is_none() && options.filter.is_none() && version != 2 && stored_flags != 0 {
-        key = find_header_key(bytes);
+    if model && options.filter.is_none() {
+        if !needs_key(bytes) {
+            // Hosts pass one key for all files of a game, plain ones included.
+            key = None;
+        } else if key.is_none() {
+            key = find_key(bytes);
+        }
     }
     let has_filter = options.filter.is_some() || key.is_some();
     let flags = match version {

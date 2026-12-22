@@ -348,6 +348,34 @@ fn packed_pixel(format: Packed, mut word: u32, windows: bool) -> Pixel {
     }
 }
 
+/// Expands `RL` data: runs of one repeated pixel and of literal pixels.
+/// `rgba_size` is the size the picture has as RGBA8.
+pub(crate) fn expand_runs(bytes: &[u8], kind: &str, rgba_size: usize) -> Result<Vec<u8>> {
+    let (pixel, size) = match kind {
+        "L8" | "A8" => (1, rgba_size / 4),
+        "RGBA5650" | "RGBA5551" | "RGBA4444" => (2, rgba_size / 2),
+        _ => (4, rgba_size),
+    };
+    let truncated = || Error::invalid("PSB model: truncated RL texture");
+    let mut out = Vec::with_capacity(size);
+    let mut rest = bytes;
+    while let Some((&control, tail)) = rest.split_first() {
+        let count = usize::from(control & 0x7f);
+        let (length, times) = if control & 0x80 != 0 {
+            (pixel, count + 3)
+        } else {
+            ((count + 1) * pixel, 1)
+        };
+        let (data, tail) = tail.split_at_checked(length).ok_or_else(truncated)?;
+        if length * times > size - out.len() {
+            return Err(Error::invalid("PSB model: RL texture is too long"));
+        }
+        (0..times).for_each(|_| out.extend_from_slice(data));
+        rest = tail;
+    }
+    Ok(out)
+}
+
 /// Decodes the full atlas storage rectangle. For uncompressed textures the root
 /// PSB `spec` selects the serialized channel layout.
 pub fn decode_texture(
@@ -485,5 +513,15 @@ mod tests {
         assert_eq!(halve(&pixels, 2, 2), [150, 0, 0, 127]);
         assert_eq!(halve(&pixels, 4, 1).len(), 8);
         assert_eq!(halve(&[1, 2, 3, 255], 1, 1), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn expands_runs() {
+        let bytes = [0x81, 1, 2, 3, 4, 0x01, 5, 5, 5, 5, 6, 6, 6, 6];
+        let out = expand_runs(&bytes, "RGBA8", 24).unwrap();
+        assert_eq!(out[..16], [1, 2, 3, 4].repeat(4));
+        assert_eq!(out[16..], [5, 5, 5, 5, 6, 6, 6, 6]);
+        assert!(expand_runs(&bytes, "RGBA8", 20).is_err());
+        assert!(expand_runs(&bytes[..12], "RGBA8", 24).is_err());
     }
 }
