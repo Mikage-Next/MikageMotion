@@ -311,10 +311,12 @@ pub(crate) fn prepare_frame(
 
 fn check_storage(atlas: &Atlas) -> Result<()> {
     let t = &atlas.texture;
-    let (w, h) = (u64::from(t.width), u64::from(t.height));
     let valid = if t.bc3.is_empty() {
+        let (w, h) = t.stored_size();
+        let (w, h) = (u64::from(w), u64::from(h));
         w.checked_mul(h).and_then(|p| p.checked_mul(4)) == Some(t.rgba.len() as u64)
     } else {
+        let (w, h) = (u64::from(t.width), u64::from(t.height));
         t.rgba.is_empty()
             && t.kind == "DXT5"
             && w.div_ceil(4)
@@ -420,5 +422,19 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         let error = prepare_frame(&model(1.0), &Pose::default(), 0, 100).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn clips_by_an_empty_mask_leave_the_plan_blank() {
+        let mut plan = prepare_frame(&model(1.0), &Pose::default(), 100, 100).unwrap();
+        assert!(!plan.is_blank());
+        plan.mask_count = 1;
+        plan.meshes[0].clips.push(crate::plan::Clip {
+            mask: 0,
+            outside: false,
+        });
+        assert!(plan.is_blank());
+        plan.ops.insert(0, Op::DrawMask { mask: 0, mesh: 0 });
+        assert!(!plan.is_blank());
     }
 }

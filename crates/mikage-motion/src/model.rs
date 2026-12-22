@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::document::{read_model_document, Document, ParseOptions};
 use crate::error::{Error, Result};
-use crate::texture::{block_size, decode_texture, rgba_size, MAX_DIMENSION};
+use crate::texture::{block_size, decode_bc3, decode_texture, halve, rgba_size, MAX_DIMENSION};
 use crate::value::Value;
 
 const MAX_MODEL_RGBA_BYTES: usize = 256 * 1024 * 1024;
@@ -42,6 +42,9 @@ pub struct Texture {
     pub kind: String,
     pub rgba: Vec<u8>,
     pub bc3: Vec<u8>,
+    /// How many times `rgba` was halved, see [`Model::halve_atlases`]. The
+    /// other fields keep the size in the file.
+    pub halvings: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -137,6 +140,14 @@ pub enum ArchiveRole {
     Library,
 }
 
+impl Texture {
+    /// The size of the picture in `rgba`.
+    pub fn stored_size(&self) -> (u32, u32) {
+        let halved = |v: u32| v.checked_shr(self.halvings).unwrap_or(0).max(1);
+        (halved(self.width), halved(self.height))
+    }
+}
+
 impl Model {
     /// Loads a standalone model with decoded atlases. A missing key of an
     /// encrypted file is recovered from its header where possible.
@@ -158,6 +169,31 @@ impl Model {
         let (document, first_string) = read_model_document(bytes, options)?;
         let budget = MAX_MODEL_RGBA_BYTES.max(options.limits.max_file_bytes);
         build(document, storage, role, budget, &first_string)
+    }
+
+    /// Halves every atlas `times` times to save memory. Icons and meshes keep
+    /// their coordinates. Call it before the model is shared: atlases in use
+    /// elsewhere stay as they are.
+    pub fn halve_atlases(&mut self, times: u32) -> Result<()> {
+        for archive in self.archives.iter_mut().filter_map(Arc::get_mut) {
+            archive.halve_atlases(times)?;
+        }
+        let textures = self.sources.values_mut().map(|a| &mut a.texture);
+        for texture in textures.filter_map(Arc::get_mut) {
+            if !texture.bc3.is_empty() {
+                texture.rgba = decode_bc3(texture.width, texture.height, &texture.bc3)?;
+                texture.bc3 = Vec::new();
+            }
+            for _ in 0..times {
+                let (width, height) = texture.stored_size();
+                if (width, height) == (1, 1) {
+                    break;
+                }
+                texture.rgba = halve(&texture.rgba, width, height);
+                texture.halvings += 1;
+            }
+        }
+        Ok(())
     }
 
     pub fn primary_archive(&self) -> &Model {

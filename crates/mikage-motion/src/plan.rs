@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::sync::Arc;
 
+use crate::error::Result;
 use crate::model::{Model, Texture};
+use crate::pose::Pose;
 
 pub const MAX_MESH_DIVISIONS: u32 = 64;
 
@@ -179,6 +181,12 @@ pub struct Mesh {
     pub corner_colors: Option<[u32; 4]>,
 }
 
+impl Mesh {
+    fn invisible(&self) -> bool {
+        self.opacity * self.gain[3] <= 0.0
+    }
+}
+
 /// Limits a mesh to the area a mask covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clip {
@@ -216,17 +224,112 @@ pub struct FramePlan {
 }
 
 impl FramePlan {
+    /// The draw list of `pose` without a player, for hosts which decide the
+    /// canvas later than the pose (see [`Player::display_pose`]).
+    ///
+    /// [`Player::display_pose`]: crate::Player::display_pose
+    pub fn build(model: &Arc<Model>, pose: &Pose, width: u32, height: u32) -> Result<Self> {
+        crate::scene::prepare_frame(model, pose, width, height)
+    }
+
+    /// The meshes drawn in colour, in order.
+    pub fn colored(&self) -> impl Iterator<Item = &Mesh> {
+        self.ops.iter().filter_map(|op| match *op {
+            Op::DrawColor { mesh } => self.meshes.get(mesh as usize),
+            _ => None,
+        })
+    }
+
+    /// Whether nothing can show: every mesh is transparent or clipped by a
+    /// mask nothing is drawn into.
+    pub fn is_blank(&self) -> bool {
+        let mut filled = vec![false; self.mask_count as usize];
+        for op in &self.ops {
+            if let Op::DrawMask { mask, .. } = *op {
+                filled[mask as usize] = true;
+            }
+        }
+        self.colored().all(|mesh| {
+            mesh.invisible()
+                || mesh
+                    .clips
+                    .iter()
+                    .any(|c| !c.outside && !filled[c.mask as usize])
+        })
+    }
+
+    /// The canvas pixels the picture covers (left, top, right, bottom), a
+    /// little generous: only a few points of each mesh are evaluated. `None`
+    /// when nothing is drawn.
+    pub fn content_bounds(&self) -> Option<[f64; 4]> {
+        const STEPS: u32 = 4;
+        let far = f64::INFINITY;
+        let mut all = [far, far, -far, -far];
+        let mut grow = |b: [f64; 4]| {
+            all = [
+                all[0].min(b[0]),
+                all[1].min(b[1]),
+                all[2].max(b[2]),
+                all[3].max(b[3]),
+            ];
+        };
+        for mesh in self.colored().filter(|m| !m.invisible()) {
+            let coarse = MeshGrid {
+                x: mesh.grid.x.min(STEPS),
+                y: mesh.grid.y.min(STEPS),
+            };
+            let mut b = [far, far, -far, -far];
+            for v in self.points(mesh, coarse) {
+                b = [b[0].min(v.x), b[1].min(v.y), b[2].max(v.x), b[3].max(v.y)];
+            }
+            // Between two points a curve can bulge out a bit further.
+            let (x, y) = ((b[2] - b[0]) / 16.0 + 1.0, (b[3] - b[1]) / 16.0 + 1.0);
+            grow([b[0] - x, b[1] - y, b[2] + x, b[3] + y]);
+            for p in &mesh.spatial_passes {
+                grow([p.left, p.top, p.right, p.bottom].map(f64::from));
+            }
+        }
+        (all[0] <= all[2] && all[1] <= all[3] && all.iter().all(|v| v.is_finite())).then_some(all)
+    }
+
+    /// Keeps the `width` by `height` rectangle of the canvas at (`left`,
+    /// `top`), so that a renderer needs a target of that size only. Filters
+    /// keep their place on the whole canvas as long as the rectangle holds
+    /// [`FramePlan::content_bounds`].
+    pub fn crop(&mut self, left: u32, top: u32, width: u32, height: u32) {
+        self.viewport.tx -= f64::from(left);
+        self.viewport.ty -= f64::from(top);
+        self.width = width;
+        self.height = height;
+        for p in self.meshes.iter_mut().flat_map(|m| &mut m.spatial_passes) {
+            p.left = p.left.saturating_sub(left).min(width);
+            p.right = p.right.saturating_sub(left).min(width);
+            p.top = p.top.saturating_sub(top).min(height);
+            p.bottom = p.bottom.saturating_sub(top).min(height);
+        }
+    }
+
+    /// Multiplies the colour of every mesh, not its alpha, before it blends.
+    pub fn tint(&mut self, factor: f64) {
+        for mesh in &mut self.meshes {
+            mesh.gain[..3].iter_mut().for_each(|g| *g *= factor);
+        }
+    }
+
     /// The vertices of one of this plan's meshes in canvas pixels, row by row
     /// with `grid.x + 1` points per row. Each cell joins top right and bottom
     /// left.
     pub fn tessellate(&self, mesh: &Mesh) -> Vec<GpuVertex> {
+        self.points(mesh, mesh.grid)
+    }
+
+    fn points(&self, mesh: &Mesh, grid: MeshGrid) -> Vec<GpuVertex> {
         let chain: Vec<(&Deformer, f64)> = mesh
             .chain
             .iter()
             .filter_map(|&i| self.deformers.get(i as usize))
             .map(|d| (d, d.determinant()))
             .collect();
-        let grid = mesh.grid;
         let mut vertices = Vec::with_capacity(grid.point_count());
         let bounds = &mesh.bounds;
         for j in 0..=grid.y {

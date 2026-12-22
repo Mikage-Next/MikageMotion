@@ -91,7 +91,11 @@ impl Uploader {
 
     fn create(&self, source: &Texture) -> Result<wgpu::BindGroup> {
         let shared = &*self.0;
-        let (width, height) = (source.width, source.height);
+        let (width, height) = if source.bc3.is_empty() {
+            source.stored_size()
+        } else {
+            (source.width, source.height)
+        };
         let max = shared.device.limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max || height > max {
             return Err(Error::new(

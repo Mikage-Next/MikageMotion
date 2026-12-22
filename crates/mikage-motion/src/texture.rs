@@ -411,6 +411,33 @@ pub fn decode_texture(
         .collect())
 }
 
+/// Half the size with a 2 by 2 box filter; colours are weighted by alpha.
+pub(crate) fn halve(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (width, height) = (width as usize, height as usize);
+    let (columns, rows) = ((width / 2).max(1), (height / 2).max(1));
+    let mut out = Vec::with_capacity(columns * rows * 4);
+    for y in 0..rows {
+        let lines = [y * 2, (y * 2 + 1).min(height - 1)];
+        for x in 0..columns {
+            let mut sum = [0u32; 4];
+            for line in lines {
+                for column in [x * 2, (x * 2 + 1).min(width - 1)] {
+                    let at = (line * width + column) * 4;
+                    let alpha = u32::from(rgba[at + 3]);
+                    for k in 0..3 {
+                        sum[k] += u32::from(rgba[at + k]) * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+            }
+            let weight = sum[3].max(1);
+            out.extend(sum[..3].iter().map(|c| (c / weight) as u8));
+            out.push((sum[3] / 4) as u8);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +477,13 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         let error = decode_texture(8193, 1, "A8", "win", &[]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Limit);
+    }
+
+    #[test]
+    fn halving_weighs_colours_by_alpha() {
+        let pixels = [200, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 255];
+        assert_eq!(halve(&pixels, 2, 2), [150, 0, 0, 127]);
+        assert_eq!(halve(&pixels, 4, 1).len(), 8);
+        assert_eq!(halve(&[1, 2, 3, 255], 1, 1), [1, 2, 3, 255]);
     }
 }

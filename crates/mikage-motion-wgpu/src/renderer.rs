@@ -17,6 +17,9 @@ use crate::wgpu;
 /// would overwrite the data of one that has not run yet.
 pub const FRAMES_PER_SUBMIT: usize = 8;
 
+/// Stencil attachments kept, one per target size.
+const STENCILS: usize = 4;
+
 /// What the target holds before the model is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Load {
@@ -63,7 +66,8 @@ pub struct Renderer {
     grids: HashMap<(u32, u32), Grid>,
     slots: Vec<Slot>,
     next_slot: usize,
-    stencil: Option<Attachment>,
+    /// The most recently used last.
+    stencils: Vec<Attachment>,
     below: Option<(Attachment, wgpu::BindGroup)>,
     schedule: Schedule,
     data: Data,
@@ -136,7 +140,7 @@ impl Renderer {
             grids: HashMap::new(),
             slots,
             next_slot: 0,
-            stencil: None,
+            stencils: Vec::new(),
             below: None,
             schedule: Schedule::default(),
             data: Data::default(),
@@ -222,14 +226,22 @@ impl Renderer {
     }
 
     fn attachments(&mut self, size: (u32, u32)) {
-        if self.stencil.as_ref().is_none_or(|s| s.size != size) {
-            self.stencil = Some(self.texture(
-                size,
-                compat::STENCIL_FORMAT,
-                wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ));
-        }
-        if self.schedule.reads() && self.below.as_ref().is_none_or(|b| b.0.size != size) {
+        // Several characters may take turns with targets of their own sizes.
+        let stencil = match self.stencils.iter().position(|s| s.size == size) {
+            Some(i) => self.stencils.remove(i),
+            None => {
+                if self.stencils.len() == STENCILS {
+                    self.stencils.remove(0);
+                }
+                let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+                self.texture(size, compat::STENCIL_FORMAT, usage)
+            }
+        };
+        self.stencils.push(stencil);
+        // The copy is read by pixel, so a larger one serves as well.
+        let old = self.below.as_ref().map_or((0, 0), |b| b.0.size);
+        if self.schedule.reads() && (old.0 < size.0 || old.1 < size.1) {
+            let size = (old.0.max(size.0), old.1.max(size.1));
             let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
             let copy = self.texture(size, self.format, usage);
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -346,7 +358,7 @@ impl Renderer {
             &self.data,
         );
         let view = target.create_view(&Default::default());
-        let Some(stencil) = &self.stencil else {
+        let Some(stencil) = self.stencils.last() else {
             return Err(argument("missing stencil attachment"));
         };
         let clear = match load {

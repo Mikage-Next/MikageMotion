@@ -317,3 +317,41 @@ fn mosaic_and_blur_read_the_picture() {
     close(pixel(&image, 8, 8), [0, 0, 0, 255]);
     close(pixel(&image, 24, 24), [0, 0, 0, 255]);
 }
+
+#[test]
+fn a_cropped_plan_draws_the_same_pixels() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut filtered = quad(1, 9.0, 13.0, 20.0);
+    filtered.blend_mode = mikage_motion::MOSAIC_MODE;
+    filtered.spatial_passes = vec![SpatialPass {
+        left: 8,
+        top: 8,
+        right: 32,
+        bottom: 40,
+        mosaic_cell: 8.0,
+        mosaic_phase: [-0.125, -0.625],
+        ..SpatialPass::default()
+    }];
+    let atlases = vec![solid([255, 0, 0, 255]), solid([0, 0, 255, 200])];
+    let meshes = vec![quad(0, 12.0, 10.0, 17.0), filtered];
+    let mut plan = plan(atlases, meshes, &[]);
+    plan.width = 64;
+    plan.height = 64;
+    let bounds = plan.content_bounds().unwrap();
+    assert!(bounds[0] <= 8.0 && bounds[1] <= 8.0 && bounds[2] >= 32.0 && bounds[3] >= 40.0);
+    let full = renderer.render_image(&plan).unwrap();
+    assert!(!plan.is_blank());
+    plan.crop(5, 7, 40, 36);
+    let part = renderer.render_image(&plan).unwrap();
+    assert!(part.iter().any(|&b| b != 0));
+    for y in 0..36 {
+        for x in 0..40 {
+            assert_eq!(
+                part[(y * 40 + x) * 4..][..4],
+                full[((y + 7) * 64 + x + 5) * 4..][..4]
+            );
+        }
+    }
+}
