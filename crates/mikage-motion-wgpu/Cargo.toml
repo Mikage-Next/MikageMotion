@@ -1,0 +1,20 @@
+[package]
+name = "mikage-motion-wgpu"
+description = "wgpu renderer for mikage-motion draw lists: the vertex shader bends the sprites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["wgpu-25"]
+wgpu-25 = ["dep:wgpu25"]
+wgpu-30 = ["dep:wgpu30"]
+
+[dependencies]
+mikage-motion = { path = "../mikage-motion" }
+wgpu25 = { package = "wgpu", version = "25", optional = true }
+wgpu30 = { package = "wgpu", version = "30", optional = true }
+
+[dev-dependencies]
+naga = { version = "25", features = ["wgsl-in", "msl-out"] }
