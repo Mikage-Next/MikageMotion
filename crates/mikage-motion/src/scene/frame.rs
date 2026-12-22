@@ -237,7 +237,11 @@ pub(crate) fn prepare_frame(
             blend_mode: d.blend.mode,
             gain: d.blend.gain,
             grayscale: d.blend.grayscale,
-            opacity: d.transform.opacity,
+            opacity: if d.shape_only {
+                1.0
+            } else {
+                d.transform.opacity
+            },
             clips: d.clips.clone(),
             spatial_passes: Vec::new(),
             corner_colors: d.corner_colors,
@@ -304,7 +308,8 @@ pub(crate) fn prepare_frame(
             a.transform.z.total_cmp(&b.transform.z)
         }
     });
-    ops.extend(order.into_iter().map(|mesh| Op::DrawColor { mesh }));
+    let shown = order.into_iter().filter(|&i| !draws[i as usize].shape_only);
+    ops.extend(shown.map(|mesh| Op::DrawColor { mesh }));
     plan.ops = ops;
     Ok(plan)
 }
@@ -422,6 +427,55 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         let error = prepare_frame(&model(1.0), &Pose::default(), 0, 100).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Invalid);
+    }
+
+    /// Two sprites under a stencil of `kind` that names a layer of `opacity`.
+    fn masked(kind: i64, opacity: i64) -> FramePlan {
+        let sprite = |label: &str, opacity: i64| {
+            let content = [
+                ("src", text("s")),
+                ("icon", text("i")),
+                ("opa", Value::Int(opacity)),
+            ];
+            layer(object(content), vec![("label", text(label))])
+        };
+        let stencil = layer(
+            object([("src", text("blank"))]),
+            vec![
+                ("type", Value::Int(12)),
+                ("stencilType", Value::Int(kind)),
+                (
+                    "stencilCompositeMaskLayerList",
+                    Value::Array(vec![text("frame")]),
+                ),
+                (
+                    "children",
+                    Value::Array(vec![sprite("a", 255), sprite("b", 255)]),
+                ),
+            ],
+        );
+        let layers = vec![sprite("frame", opacity), stencil, sprite("other", 0)];
+        let motion = object([("layer", Value::Array(layers))]);
+        let mut model = Model::clone(&model(1.0));
+        model.object = object([("c", object([("motion", object([("m", motion)]))]))]);
+        prepare_frame(&Arc::new(model), &Pose::default(), 100, 100).unwrap()
+    }
+
+    #[test]
+    fn a_transparent_mask_layer_still_clips() {
+        for (kind, outside) in [(5, false), (6, true)] {
+            let plan = masked(kind, 0);
+            // The frame is a mask but not in the picture; "other" is neither.
+            assert_eq!(plan.meshes.len(), 3);
+            assert_eq!(plan.colored().count(), 2);
+            assert!(plan.ops.contains(&Op::DrawMask { mask: 0, mesh: 0 }));
+            assert_eq!(plan.meshes[0].opacity, 1.0);
+            let clip = crate::plan::Clip { mask: 0, outside };
+            assert!(plan.colored().all(|m| m.clips == [clip]));
+            assert!(!plan.is_blank());
+        }
+        // An opaque one is drawn as well.
+        assert_eq!(masked(5, 255).colored().count(), 3);
     }
 
     #[test]

@@ -29,6 +29,7 @@ impl<'m> Scene<'m, '_> {
             tint,
             src,
             icon,
+            shape_only,
         } = sprite;
         let pose = self.pose;
         let flags = bits_field(layer, "meshSyncChildMask", 0);
@@ -120,7 +121,7 @@ impl<'m> Scene<'m, '_> {
         let Some((atlas, slice)) = slice else {
             return Ok(());
         };
-        if self.points.is_some() || t.opacity <= 0.0 {
+        if self.points.is_some() || (t.opacity <= 0.0 && !shape_only) {
             return Ok(());
         }
         let bent = mesh_type == 1.0 && has_patch;
@@ -165,7 +166,13 @@ impl<'m> Scene<'m, '_> {
             priority: self.draws.len(),
             patch: bent.then(|| Box::new(patch)),
             grid,
-            clips: self.clips.clone(),
+            // Masks inside masks don't add up for a mere shape.
+            clips: if shape_only {
+                Vec::new()
+            } else {
+                self.clips.clone()
+            },
+            shape_only,
             parent: mesh_layer.inherited,
             rigid_tail,
             rigid_offset,

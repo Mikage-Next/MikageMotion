@@ -55,6 +55,8 @@ struct Draw<'m> {
     patch: Option<Box<Patch>>,
     grid: MeshGrid,
     clips: Vec<Clip>,
+    /// A fully transparent mask layer: only its shape counts.
+    shape_only: bool,
     parent: Option<u32>,
     rigid_tail: Option<u32>,
     rigid_offset: [f64; 2],
@@ -65,12 +67,41 @@ struct Draw<'m> {
 
 /// What the layers of one motion share.
 struct Scope<'m> {
-    /// Label and draw range of each layer, for stencil references.
-    layers: Vec<(&'m str, (usize, usize))>,
+    /// Label and draw range of each layer, for stencil references, and
+    /// whether the draw is the layer's own.
+    layers: Vec<(&'m str, (usize, usize), bool)>,
+    /// The labels stencils of this motion name, sorted, once asked for.
+    mask_labels: Option<Vec<&'m str>>,
     references: Vec<(usize, &'m [Value])>,
     tint: [f32; 4],
     reorder: bool,
     ranges: Vec<(usize, usize)>,
+}
+
+impl<'m> Scope<'m> {
+    /// Whether a stencil of `motion` names the layer `label`.
+    fn is_mask(&mut self, motion: &'m Value, label: &str) -> bool {
+        let labels = self.mask_labels.get_or_insert_with(|| {
+            let mut labels = Vec::new();
+            collect_mask_labels(motion.find("layer"), 0, &mut labels);
+            labels.sort_unstable();
+            labels
+        });
+        labels.binary_search(&label).is_ok()
+    }
+}
+
+fn collect_mask_labels<'m>(layers: Option<&'m Value>, depth: u32, out: &mut Vec<&'m str>) {
+    // Deeper trees are refused by the walk itself.
+    if depth > 96 {
+        return;
+    }
+    for layer in layers.and_then(Value::as_array).into_iter().flatten() {
+        let list = layer.find("stencilCompositeMaskLayerList");
+        let names = list.and_then(Value::as_array).into_iter().flatten();
+        out.extend(names.filter_map(Value::as_str));
+        collect_mask_labels(layer.find("children"), depth + 1, out);
+    }
 }
 
 struct Scene<'m, 'p> {
@@ -152,6 +183,7 @@ impl<'m, 'p> Scene<'m, 'p> {
         let frame = parameter_frame(motion, motion, self.pose, frame)?;
         let mut scope = Scope {
             layers: Vec::new(),
+            mask_labels: None,
             references: Vec::new(),
             tint,
             reorder: false,
@@ -223,13 +255,14 @@ impl<'m, 'p> Scene<'m, 'p> {
     }
 
     fn resolve_stencils(&mut self, scope: &mut Scope<'m>) -> Result<()> {
-        scope.layers.sort_by_key(|&(label, _)| label);
+        scope.layers.sort_by_key(|&(label, ..)| label);
         for &(mask, labels) in &scope.references {
             let members = &mut self.masks[mask];
+            let draws = &self.draws;
             for label in labels {
                 let label = label.as_str().unwrap_or("");
-                let start = scope.layers.partition_point(|&(l, _)| l < label);
-                for &(l, (lo, hi)) in &scope.layers[start..] {
+                let start = scope.layers.partition_point(|&(l, ..)| l < label);
+                for &(l, (lo, hi), own) in &scope.layers[start..] {
                     if l != label {
                         break;
                     }
@@ -237,7 +270,7 @@ impl<'m, 'p> Scene<'m, 'p> {
                         return Err(Error::limit("E-mote stencil reference budget exceeded"));
                     }
                     self.mask_members += hi - lo;
-                    members.extend(lo..hi);
+                    members.extend((lo..hi).filter(|&i| own || !draws[i].shape_only));
                 }
             }
             members.sort_unstable();
@@ -379,7 +412,15 @@ impl<'m, 'p> Scene<'m, 'p> {
             scope.references.push((self.masks.len(), refs));
             self.masks.push(Vec::new());
         }
-        if need_sprite && (kind == 0.0 || kind == 12.0) && (t.opacity > 0.0 || collecting_points) {
+        // A mask works by its shape, even when its layer is fully transparent.
+        let shape_only = !collecting_points
+            && kind == 0.0
+            && t.opacity <= 0.0
+            && !src.is_empty()
+            && src != "blank"
+            && scope.is_mask(motion, string_field(layer, "label"));
+        let shown = t.opacity > 0.0 || shape_only || collecting_points;
+        if need_sprite && (kind == 0.0 || kind == 12.0) && shown {
             let sprite = Sprite {
                 archive,
                 layer,
@@ -387,6 +428,7 @@ impl<'m, 'p> Scene<'m, 'p> {
                 tint: scope.tint,
                 src,
                 icon,
+                shape_only,
             };
             self.sprite(sprite, &mut t, &mut mesh_layer, mesh_type)?;
         }
@@ -433,9 +475,10 @@ impl<'m, 'p> Scene<'m, 'p> {
         // its drawables, but the host layer's separately attached children are
         // not part of that source.
         if !collecting_points {
+            let range = (begin_draw, self.draws.len());
             scope
                 .layers
-                .push((string_field(layer, "label"), (begin_draw, self.draws.len())));
+                .push((string_field(layer, "label"), range, kind == 0.0));
         }
         if scope.reorder {
             scope.ranges[layer_index].1 = self.draws.len();
@@ -460,6 +503,7 @@ struct Sprite<'m, 'a> {
     tint: [f32; 4],
     src: &'m str,
     icon: &'m str,
+    shape_only: bool,
 }
 
 fn walk_points(model: &Model, pose: &Pose, walk: Walk) -> Result<PointShapes> {
